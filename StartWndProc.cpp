@@ -100,6 +100,11 @@ struct ResultDialogData {
     std::wstring hashKey;  // ← НОВОЕ ПОЛЕ
 };
 
+#define ID_MODIFIER_FIRST    7100
+#define ID_MODIFIER_LAST     7101
+#define ID_MODIFIER_DISTINCT 7102
+#define ID_NUMBER_BLOCK      7103
+
 // ========== ДЛЯ ДИАЛОГОВОГО ОКНА РЕЗУЛЬТАТОВ ==========
 #define ID_RESULT_DIALOG_CLOSE     5050
 #define ID_RESULT_1C_QUERY         5002
@@ -293,6 +298,17 @@ HBRUSH g_hLogInfoBrush = nullptr;        // кисть для INFO
 HBRUSH g_hLogWarningBrush = nullptr;     // кисть для WARNING
 HBRUSH g_hLogErrorBrush = nullptr;       // кисть для ERROR
 
+#define ID_SORT_ASC  7200   // СОРТИРОВАТЬ ПО ВОЗР
+#define ID_SORT_DESC 7201   // СОРТИРОВАТЬ ПО УБЫВ
+
+// Структура для хранения модификаторов блока ВЫБРАТЬ*
+struct SelectModifiers {
+    bool hasFirst = false;      // есть ли ПЕРВЫЕ
+    bool hasLast = false;       // есть ли ПОСЛЕДНИЕ  
+    bool hasDistinct = false;   // есть ли РАЗЛИЧНЫЕ
+    int numberValue = 0;        // число после ПЕРВЫЕ/ПОСЛЕДНИЕ
+};
+
 // Константы для панели результатов
 #define ID_RESULT_PANEL 5002              // ID для панели результата
 #define ID_LOG_PANEL    5003              // ID для панели логов hAIButton 
@@ -305,7 +321,10 @@ std::vector<std::wstring> g_sqlCommands = {
     L"ОБЪЕДИНИТЬ ВСЕ", L"ПЕРЕСЕЧЕНИЕ", L"РАЗНОСТЬ",
     L"ВЫБРАТЬ РАЗЛИЧНЫЕ", L"ВЫБРАТЬ ПЕРВЫЕ", L"ВЫБРАТЬ ПОСЛЕДНИЕ",
     L"УПОРЯДОЧИТЬ ПО ВОЗРАСТ", L"УПОРЯДОЧИТЬ ПО УБЫВ",
-    L"Кастом Блок"
+    L"Кастом Блок",
+    L"ПЕРВЫЕ", L"ПОСЛЕДНИЕ", L"РАЗЛИЧНЫЕ",
+    L"СОРТИРОВАТЬ ПО ВОЗР",   // ← НОВОЕ
+    L"СОРТИРОВАТЬ ПО УБЫВ"    // ← НОВОЕ
 };
 
 std::vector<std::wstring> g_1cCommands = {
@@ -421,6 +440,12 @@ std::wstring NormalizeString(const std::wstring& input) {
         result.replace(pos, 2, L"<>");
     }
 
+    // В NormalizeString(), после других замен, добавьте:
+// Заменяем "УПОРЯДОЧИТЬ" на "СОРТИРОВАТЬ"
+    while ((pos = result.find(L"УПОРЯДОЧИТЬ")) != std::wstring::npos) {
+        result.replace(pos, 12, L"СОРТИРОВАТЬ");
+    }
+
     // 5. Удаляем кавычки вокруг значений (одинарные)
     //    'IT' → IT
     result.erase(std::remove(result.begin(), result.end(), L'\''), result.end());
@@ -460,6 +485,10 @@ std::wstring NormalizeFieldName(const std::wstring& field) {
     }
     else if (result.find(L"СПРАВОЧНИК.") == 0) {
         result = result.substr(10);
+    }
+    // ↓↓↓ НОВОЕ: удаляем "СОТРУДНИКИ." (без СПРАВОЧНИК)
+    else if (result.find(L"СОТРУДНИКИ.") == 0) {
+        result = result.substr(10);  // длина "СОТРУДНИКИ." = 10
     }
 
     // 2. Удаляем "КАК ..." (включая пробел после КАК, если есть)
@@ -708,6 +737,23 @@ ParsedQuery Parse1CQuery(const std::wstring& query) {
     // ОТЛАДКА: выводим вырезанную часть с полями
     OutputDebugString(L"=== DEBUG Parse1CQuery ===\n");
     OutputDebugString((L"fieldsPart = '" + fieldsPart + L"'\n").c_str());
+
+    // ========== НОВОЕ: Удаляем модификаторы из строки полей ==========
+// Удаляем "ПЕРВЫЕ", "ПОСЛЕДНИЕ", "РАЗЛИЧНЫЕ" и следующие за ними цифры
+    std::vector<std::wstring> modifiers = { L"ПЕРВЫЕ", L"ПОСЛЕДНИЕ", L"РАЗЛИЧНЫЕ" };
+    for (const auto& mod : modifiers) {
+        size_t pos = fieldsPart.find(mod);
+        if (pos != std::wstring::npos) {
+            // Удаляем модификатор
+            fieldsPart.erase(pos, mod.length());
+            // Удаляем следующие за ним цифры (например, "3" из "ПЕРВЫЕ3")
+            while (pos < fieldsPart.length() && iswdigit(fieldsPart[pos])) {
+                fieldsPart.erase(pos, 1);
+            }
+            break; // нашли один модификатор - выходим
+        }
+    }
+    OutputDebugString((L"fieldsPart после удаления модификатора = '" + fieldsPart + L"'\n").c_str());
 
 
     // Разбиваем поля по запятым
@@ -1713,6 +1759,8 @@ void DrawNode(HDC hdc, VisualNode& node) {
     // Определяем тип блока
     bool isCommand = (node.command == L"ВЫБРАТЬ" || node.command == L"ИЗ" ||
         node.command == L"ГДЕ" || node.command == L"СОРТИРОВАТЬ ПО" ||
+        node.command == L"СОРТИРОВАТЬ ПО ВОЗР" ||  // ← ДОБАВИТЬ
+        node.command == L"СОРТИРОВАТЬ ПО УБЫВ" ||  // ← ДОБАВИТЬ
         node.command == L"ОГРАНИЧИТЬ" || node.command == L"ОБЪЕДИНИТЬ");
     bool isCustom = (node.command == L"Кастом Блок");
     bool isField = !isCommand && !isCustom && !node.command.empty();
@@ -2041,7 +2089,6 @@ std::wstring TranslateToSQL() {
 
     std::wstring sql;
 
-    // Защита от рекурсии
     static bool isTranslating = false;
     if (isTranslating) {
         OutputDebugString(L"TranslateToSQL: РЕКУРСИЯ! Выход\n");
@@ -2050,7 +2097,6 @@ std::wstring TranslateToSQL() {
     isTranslating = true;
 
     try {
-        // Находим блок ВЫБРАТЬ*
         VisualNode* startNode = nullptr;
         for (auto& node : g_visualNodes) {
             if (node.command == L"ВЫБРАТЬ*") {
@@ -2060,40 +2106,110 @@ std::wstring TranslateToSQL() {
         }
 
         if (!startNode) {
-            OutputDebugString(L"TranslateToSQL: startNode не найден\n");
             AddLogMessage(LogLevel::LOG_ERROR, L"❌ Не найден блок ВЫБРАТЬ*", -1, -1);
             isTranslating = false;
             return L"";
         }
 
-        OutputDebugString(L"TranslateToSQL: startNode найден\n");
+        // ========== 1. СОБИРАЕМ МОДИФИКАТОРЫ (в отдельном проходе) ==========
+        bool hasFirst = false;
+        bool hasLast = false;
+        bool hasDistinct = false;
+        int limitValue = 0;
 
-        // ========== 1. СОБИРАЕМ ВСЕ ПОЛЯ ПО ЦЕПОЧКЕ ==========
+        // Проходим по всем соединениям от START
+        for (const auto& conn : g_nodeConnections) {
+            if (conn.sourceNodeId == startNode->id) {
+                for (const auto& node : g_visualNodes) {
+                    if (node.id == conn.targetNodeId) {
+                        std::wstring cmd = node.command;
+
+                        if (cmd == L"РАЗЛИЧНЫЕ") {
+                            hasDistinct = true;
+                            OutputDebugString(L"  ✅ Найден модификатор РАЗЛИЧНЫЕ\n");
+                        }
+                        else if (cmd == L"ПЕРВЫЕ") {
+                            hasFirst = true;
+                            OutputDebugString(L"  ✅ Найден модификатор ПЕРВЫЕ\n");
+
+                            // Ищем число, подключенное к ПЕРВЫЕ
+                            for (const auto& conn2 : g_nodeConnections) {
+                                if (conn2.sourceNodeId == node.id) {
+                                    for (const auto& numNode : g_visualNodes) {
+                                        if (numNode.id == conn2.targetNodeId) {
+                                            std::wstring numText = numNode.text.empty() ? numNode.command : numNode.text;
+                                            limitValue = _wtoi(numText.c_str());
+                                            OutputDebugString((L"  ✅ Число для ПЕРВЫЕ: " + std::to_wstring(limitValue) + L"\n").c_str());
+                                            break;
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        else if (cmd == L"ПОСЛЕДНИЕ") {
+                            hasLast = true;
+                            OutputDebugString(L"  ✅ Найден модификатор ПОСЛЕДНИЕ\n");
+
+                            // Ищем число, подключенное к ПОСЛЕДНИЕ
+                            for (const auto& conn2 : g_nodeConnections) {
+                                if (conn2.sourceNodeId == node.id) {
+                                    for (const auto& numNode : g_visualNodes) {
+                                        if (numNode.id == conn2.targetNodeId) {
+                                            std::wstring numText = numNode.text.empty() ? numNode.command : numNode.text;
+                                            limitValue = _wtoi(numText.c_str());
+                                            OutputDebugString((L"  ✅ Число для ПОСЛЕДНИЕ: " + std::to_wstring(limitValue) + L"\n").c_str());
+                                            break;
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Запоминаем ID модификаторов, чтобы пропустить их при сборе полей
+        std::set<int> skipNodeIds;
+        for (const auto& node : g_visualNodes) {
+            if (node.command == L"ПЕРВЫЕ" || node.command == L"ПОСЛЕДНИЕ" || node.command == L"РАЗЛИЧНЫЕ") {
+                skipNodeIds.insert(node.id);
+                OutputDebugString((L"  Пропускаем модификатор ID=" + std::to_wstring(node.id) + L"\n").c_str());
+            }
+        }
+
+        // ========== 2. СОБИРАЕМ ПОЛЯ (пропуская модификаторы и числа) ==========
         std::vector<std::wstring> selectFields;
-        std::wstring fromTable;  // ← ИСПРАВЛЕНО: пустая строка, нет значения по умолчанию!
-        std::wstring whereCondition;
-        std::wstring orderBy;
-        std::wstring limit;
-        bool hasFrom = false;
-        bool hasTableConnected = false;  // ← НОВАЯ ПЕРЕМЕННАЯ
-
         std::set<int> visitedNodes;
-        std::set<int> whereNodes;
 
-        // Функция для преобразования русского имени поля в английское
-        auto translateField = [](const std::wstring& russianField) -> std::wstring {
-            if (russianField.find(L"Код") != std::wstring::npos ||
-                russianField.find(L"ID") != std::wstring::npos) return L"ID";
-            if (russianField.find(L"Наименование") != std::wstring::npos ||
-                russianField.find(L"Name") != std::wstring::npos) return L"Name";
-            if (russianField.find(L"Отдел") != std::wstring::npos ||
-                russianField.find(L"Department") != std::wstring::npos) return L"Department";
-            if (russianField.find(L"Оклад") != std::wstring::npos ||
-                russianField.find(L"Salary") != std::wstring::npos) return L"Salary";
-            return russianField;
+        // Функция для проверки, является ли блок числовым
+        auto isNumberBlock = [](const VisualNode& node) -> bool {
+            // Проверяем команду
+            if (node.command == L"ЧИСЛО") return true;
+
+            // Проверяем текст
+            if (!node.text.empty()) {
+                bool allDigits = true;
+                for (wchar_t c : node.text) {
+                    if (!iswdigit(c)) { allDigits = false; break; }
+                }
+                if (allDigits) return true;
+            }
+
+            // Проверяем command
+            if (!node.command.empty()) {
+                bool allDigits = true;
+                for (wchar_t c : node.command) {
+                    if (!iswdigit(c)) { allDigits = false; break; }
+                }
+                if (allDigits) return true;
+            }
+
+            return false;
             };
 
-        // Рекурсивный сбор полей SELECT
         std::function<void(int)> collectFields = [&](int nodeId) {
             if (visitedNodes.count(nodeId)) return;
             visitedNodes.insert(nodeId);
@@ -2102,22 +2218,36 @@ std::wstring TranslateToSQL() {
                 if (conn.sourceNodeId == nodeId) {
                     for (const auto& node : g_visualNodes) {
                         if (node.id == conn.targetNodeId) {
-                            if (node.command == L"ИЗ") {
-                                hasFrom = true;
-                                return;
+                            // Пропускаем модификаторы
+                            if (skipNodeIds.count(node.id)) {
+                                collectFields(node.id);
+                                continue;
                             }
-                            if (node.command == L"END") {
-                                return;
+
+                            // ← НОВАЯ ПРОВЕРКА: пропускаем числовые блоки
+                            if (isNumberBlock(node)) {
+                                OutputDebugString(L"  ⏭️ Пропускаем числовой блок, не добавляем в SELECT\n");
+                                collectFields(node.id);  // идём дальше по цепочке
+                                continue;  // НЕ добавляем в selectFields!
                             }
+
+                            if (node.command == L"ИЗ") return;
+                            if (node.command == L"END") continue;
 
                             std::wstring text = node.command.empty() ? node.text : node.command;
-
                             if (node.command == L"Кастом Блок") {
                                 text = node.customText.empty() ? node.text : node.customText;
                             }
 
-                            std::wstring englishField = translateField(text);
-                            selectFields.push_back(englishField);
+                            auto translateField = [](const std::wstring& russianField) -> std::wstring {
+                                if (russianField.find(L"Код") != std::wstring::npos) return L"ID";
+                                if (russianField.find(L"Наименование") != std::wstring::npos) return L"Name";
+                                if (russianField.find(L"Отдел") != std::wstring::npos) return L"Department";
+                                if (russianField.find(L"Оклад") != std::wstring::npos) return L"Salary";
+                                return russianField;
+                                };
+
+                            selectFields.push_back(translateField(text));
                             collectFields(node.id);
                         }
                     }
@@ -2125,12 +2255,17 @@ std::wstring TranslateToSQL() {
             }
             };
 
-        OutputDebugString(L"TranslateToSQL: collectFields...\n");
         collectFields(startNode->id);
 
-        // ========== 2. СБОР FROM, WHERE, ORDER BY, LIMIT ==========
-        visitedNodes.clear();
+        collectFields(startNode->id);
 
+        // ========== 3. СБОР FROM, WHERE, ORDER BY ==========
+        std::wstring fromTable;
+        std::wstring whereCondition;
+        std::wstring orderBy;
+        bool hasFrom = false;
+
+        visitedNodes.clear();
         std::function<void(int)> processRest = [&](int nodeId) {
             if (visitedNodes.count(nodeId)) return;
             visitedNodes.insert(nodeId);
@@ -2139,51 +2274,21 @@ std::wstring TranslateToSQL() {
                 if (conn.sourceNodeId == nodeId) {
                     for (const auto& node : g_visualNodes) {
                         if (node.id == conn.targetNodeId) {
+                            if (skipNodeIds.count(node.id)) {
+                                processRest(node.id);
+                                continue;
+                            }
                             if (node.command == L"END") continue;
 
-                            std::wstring text = node.command.empty() ? node.text : node.command;
-
-                            if (node.command == L"Кастом Блок") {
-                                text = node.customText.empty() ? node.text : node.customText;
-                            }
-
-                            // ========== ОБРАБОТКА FROM (ИЗ) ==========
                             if (node.command == L"ИЗ") {
-                                // Ищем таблицу, соединённую с ИЗ
+                                hasFrom = true;
                                 for (const auto& nextConn : g_nodeConnections) {
                                     if (nextConn.sourceNodeId == node.id) {
                                         for (const auto& tableNode : g_visualNodes) {
                                             if (tableNode.id == nextConn.targetNodeId) {
-                                                // ← ИСПРАВЛЕНО: проверяем, что это действительно таблица
                                                 if (tableNode.command.find(L"Сотрудники") != std::wstring::npos ||
                                                     tableNode.command == L"Employees") {
                                                     fromTable = L"Employees";
-                                                    hasTableConnected = true;
-                                                }
-                                                else if (tableNode.command.find(L"Товары") != std::wstring::npos ||
-                                                    tableNode.command == L"Products") {
-                                                    fromTable = L"Products";
-                                                    hasTableConnected = true;
-                                                }
-                                                else if (tableNode.command.find(L"Заказы") != std::wstring::npos ||
-                                                    tableNode.command == L"Orders") {
-                                                    fromTable = L"Orders";
-                                                    hasTableConnected = true;
-                                                }
-                                                else if (tableNode.command.find(L"Справочник.") == 0) {
-                                                    // Если это 1С справочник, пытаемся сопоставить
-                                                    if (tableNode.command.find(L"Сотрудники") != std::wstring::npos) {
-                                                        fromTable = L"Employees";
-                                                        hasTableConnected = true;
-                                                    }
-                                                    else if (tableNode.command.find(L"Товары") != std::wstring::npos) {
-                                                        fromTable = L"Products";
-                                                        hasTableConnected = true;
-                                                    }
-                                                    else if (tableNode.command.find(L"Заказы") != std::wstring::npos) {
-                                                        fromTable = L"Orders";
-                                                        hasTableConnected = true;
-                                                    }
                                                 }
                                                 break;
                                             }
@@ -2195,232 +2300,103 @@ std::wstring TranslateToSQL() {
                                 continue;
                             }
 
-                            // ========== ОБРАБОТКА WHERE (ГДЕ) ==========
                             if (node.command == L"ГДЕ") {
                                 std::wstring condition;
-
-                                // ✅ ПРОВЕРКА: есть ли вообще подключения к ГДЕ?
-                                bool hasConnections = false;
-                                for (const auto& conn : g_nodeConnections) {
-                                    if (conn.sourceNodeId == node.id) {
-                                        hasConnections = true;
-                                        break;
-                                    }
-                                }
-
-                                if (!hasConnections) {
-                                    // ❌ Блок ГДЕ есть, но ничего к нему не подключено
-                                    AddLogMessage(LogLevel::LOG_WARNING,
-                                        L"⚠️ Блок ГДЕ присутствует, но к нему ничего не подключено! Условие не будет добавлено в запрос.",
-                                        node.id, -1);
-                                    processRest(node.id);
-                                    continue;
-                                }
-
-                                // ✅ Есть подключения — собираем условие
-                                std::function<void(int)> collectCondition = [&](int id) {
-                                    for (const auto& c : g_nodeConnections) {
-                                        if (c.sourceNodeId == id) {
-                                            for (const auto& n : g_visualNodes) {
-                                                if (n.id == c.targetNodeId && n.command != L"END") {
-                                                    std::wstring txt = n.command.empty() ? n.text : n.command;
-                                                    if (n.command == L"Кастом Блок") {
-                                                        txt = n.customText.empty() ? n.text : n.customText;
-                                                    }
-
-                                                    // ========== НОВЫЕ ПРЕОБРАЗОВАНИЯ ==========
-                                                    // 1. Преобразование полей (русские → английские)
-                                                    txt = translateField(txt);
-
-                                                    // 2. Преобразование операторов сравнения
-                                                    if (txt == L"==") txt = L"=";
-                                                    if (txt == L"!=") txt = L"<>";  // SQL использует <>
-                                                    if (txt == L"И" || txt == L"и") txt = L"AND";
-                                                    if (txt == L"ИЛИ" || txt == L"или") txt = L"OR";
-
-                                                    // 3. Преобразование кавычек (двойные → одинарные)
-                                                    if (txt.length() >= 2 && txt.front() == L'"' && txt.back() == L'"') {
-                                                        txt = L"'" + txt.substr(1, txt.length() - 2) + L"'";
-                                                    }
-
-                                                    // 4. Обработка операторов "больше/меньше" (уже корректны, но добавим для полноты)
-                                                    if (txt == L">") txt = L">";
-                                                    if (txt == L"<") txt = L"<";
-                                                    if (txt == L">=") txt = L">=";
-                                                    if (txt == L"<=") txt = L"<=";
-
-                                                    condition += txt + L" ";
-                                                    whereNodes.insert(n.id);
-                                                    collectCondition(n.id);
+                                for (const auto& nextConn : g_nodeConnections) {
+                                    if (nextConn.sourceNodeId == node.id) {
+                                        for (const auto& condNode : g_visualNodes) {
+                                            if (condNode.id == nextConn.targetNodeId) {
+                                                std::wstring txt = condNode.command.empty() ? condNode.text : condNode.command;
+                                                if (condNode.command == L"Кастом Блок") {
+                                                    txt = condNode.customText.empty() ? condNode.text : condNode.customText;
                                                 }
+                                                condition += txt + L" ";
                                             }
                                         }
                                     }
-                                    };
-
-                                collectCondition(node.id);
-
+                                }
                                 if (!condition.empty()) {
                                     if (condition.back() == L' ') condition.pop_back();
-                                    whereCondition = Normalize1CIdentifier(condition);  // ← ТЕПЕРЬ ЗДЕСЬ
-                                    AddLogMessage(LogLevel::LOG_INFO,
-                                        L"✅ Условие WHERE добавлено: " + whereCondition, node.id, -1);
-
-                                    // ========== НОВАЯ ПРОВЕРКА СЕМАНТИКИ УСЛОВИЯ ==========
-                                    // Получаем текущую задачу
-                                    TaskData task = GetTaskByIDAndComplexity(g_currentTaskID, g_currentComplexityID);
-
-                                    // Извлекаем ожидаемое условие из эталонного запроса 1С
-                                    std::wstring expectedCondition;
-                                    std::wstring taskQueryUpper = task.query1C;
-                                    for (auto& c : taskQueryUpper) c = towupper(c);
-
-                                    size_t wherePos = taskQueryUpper.find(L"ГДЕ");
-                                    if (wherePos != std::wstring::npos) {
-                                        // Извлекаем текст после "ГДЕ"
-                                        expectedCondition = task.query1C.substr(wherePos + 3);
-
-                                        // Очищаем от лишних пробелов и переносов
-                                        while (!expectedCondition.empty() && (expectedCondition.front() == L' ' || expectedCondition.front() == L'\t' || expectedCondition.front() == L'\n' || expectedCondition.front() == L'\r')) {
-                                            expectedCondition.erase(0, 1);
-                                        }
-                                        while (!expectedCondition.empty() && (expectedCondition.back() == L' ' || expectedCondition.back() == L'\t' || expectedCondition.back() == L'\n' || expectedCondition.back() == L'\r')) {
-                                            expectedCondition.pop_back();
-                                        }
-                                    }
-
-                                    // Нормализуем оба условия для сравнения (убираем пробелы, кавычки, приводим к единому формату)
-                                    auto normalizeForCompare = [](const std::wstring& cond) -> std::wstring {
-                                        if (cond.empty()) return L"";
-
-                                        std::wstring result = cond;
-
-                                        // ========== ДОБАВЬТЕ ЭТОТ БЛОК ==========
-// Удаляем префикс "Справочник.Сотрудники."
-                                        size_t pos = 0;
-                                        std::wstring searchPattern = L"СПРАВОЧНИК.СОТРУДНИКИ.";
-                                        while ((pos = result.find(searchPattern, pos)) != std::wstring::npos) {
-                                            result.replace(pos, searchPattern.length(), L"");
-                                            pos += 1;
-                                        }
-                                        // ========== КОНЕЦ ДОБАВЛЕННОГО БЛОКА ==========
-
-                                        // Удаляем все пробелы и переносы
-                                        result.erase(std::remove_if(result.begin(), result.end(), [](wchar_t c) {
-                                            return c == L' ' || c == L'\t' || c == L'\n' || c == L'\r';
-                                            }), result.end());
-
-                                        // Приводим к верхнему регистру
-                                        for (auto& c : result) c = towupper(c);
-
-                                        // Заменяем операторы на единый стандарт (используем = и <> для SQL)
-                                        if (result.find(L"==") != std::wstring::npos) {
-                                            size_t pos = result.find(L"==");
-                                            result.replace(pos, 2, L"=");
-                                        }
-                                        if (result.find(L"!=") != std::wstring::npos) {
-                                            size_t pos = result.find(L"!=");
-                                            result.replace(pos, 2, L"<>");
-                                        }
-
-                                        // Убираем кавычки для сравнения значений
-                                        if (result.find(L"\"IT\"") != std::wstring::npos) {
-                                            size_t pos = result.find(L"\"IT\"");
-                                            result.replace(pos, 4, L"IT");
-                                        }
-                                        if (result.find(L"'IT'") != std::wstring::npos) {
-                                            size_t pos = result.find(L"'IT'");
-                                            result.replace(pos, 4, L"IT");
-                                        }
-
-                                        return result;
-                                        };
-
-                                    std::wstring userConditionNorm = whereCondition;  // УЖЕ НОРМАЛИЗОВАНО!
-                                    std::wstring expectedConditionNorm = Normalize1CIdentifier(expectedCondition);
-
-                                    // Сравниваем условия (только если есть ожидаемое условие)
-                                    if (!expectedConditionNorm.empty() && userConditionNorm != expectedConditionNorm) {
-                                        AddLogMessage(LogLevel::LOG_ERROR,
-                                            L"❌ Условие WHERE НЕ СООТВЕТСТВУЕТ ЗАДАНИЮ!\n"
-                                            L"   Ожидалось: " + expectedCondition + L"\n"
-                                            L"   Получено:  " + whereCondition + L"\n"
-                                            L"   Подсказка: проверьте оператор сравнения (= или !=) и значение поля.",
-                                            node.id, -1);
-                                        // Помечаем как ошибку (но не прерываем компиляцию полностью)
-                                        //whereCondition = L"";  // Очищаем условие, чтобы SQL не выполнялся
-                                        g_whereSemanticError = true;  // ← ДОБАВИТЬ ЭТУ СТРОКУ!
-                                    }
-                                    // ========== КОНЕЦ ПРОВЕРКИ ==========
+                                    whereCondition = condition;
                                 }
-                                else {
-                                    // ❌ Есть подключения, но не удалось собрать условие
-                                    AddLogMessage(LogLevel::LOG_WARNING,
-                                        L"⚠️ Блок ГДЕ имеет подключения, но не удалось собрать корректное условие!",
-                                        node.id, -1);
-                                }
-
                                 processRest(node.id);
                                 continue;
                             }
 
+                            // Обработка СОРТИРОВАТЬ ПО ВОЗР (ASC)
+                            if (node.command == L"СОРТИРОВАТЬ ПО ВОЗР") {
+                                for (const auto& nextConn : g_nodeConnections) {
+                                    if (nextConn.sourceNodeId == node.id) {
+                                        for (const auto& sortNode : g_visualNodes) {
+                                            if (sortNode.id == nextConn.targetNodeId) {
+                                                std::wstring field = sortNode.command;
+                                                if (field.find(L"Справочник.Сотрудники.") == 0) {
+                                                    field = field.substr(22);
+                                                }
+                                                if (field == L"Код") field = L"ID";
+                                                else if (field == L"Наименование") field = L"Name";
+                                                else if (field == L"Отдел") field = L"Department";
+                                                else if (field == L"Оклад") field = L"Salary";
 
+                                                orderBy = L"ORDER BY " + field + L" ASC";
+                                                break;
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                                processRest(node.id);
+                                continue;
+                            }
 
+                            // Обработка СОРТИРОВАТЬ ПО УБЫВ (DESC)
+                            if (node.command == L"СОРТИРОВАТЬ ПО УБЫВ") {
+                                for (const auto& nextConn : g_nodeConnections) {
+                                    if (nextConn.sourceNodeId == node.id) {
+                                        for (const auto& sortNode : g_visualNodes) {
+                                            if (sortNode.id == nextConn.targetNodeId) {
+                                                std::wstring field = sortNode.command;
+                                                if (field.find(L"Справочник.Сотрудники.") == 0) {
+                                                    field = field.substr(22);
+                                                }
+                                                if (field == L"Код") field = L"ID";
+                                                else if (field == L"Наименование") field = L"Name";
+                                                else if (field == L"Отдел") field = L"Department";
+                                                else if (field == L"Оклад") field = L"Salary";
 
+                                                orderBy = L"ORDER BY " + field + L" DESC";
+                                                break;
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                                processRest(node.id);
+                                continue;
+                            }
 
-
-
-
-
-
-
-
-                            // ========== ОБРАБОТКА ORDER BY (СОРТИРОВАТЬ ПО) ==========
+                            // Обычная сортировка
                             if (node.command == L"СОРТИРОВАТЬ ПО") {
                                 for (const auto& nextConn : g_nodeConnections) {
                                     if (nextConn.sourceNodeId == node.id) {
                                         for (const auto& sortNode : g_visualNodes) {
                                             if (sortNode.id == nextConn.targetNodeId) {
-                                                std::wstring field = translateField(sortNode.command);
-                                                std::wstring order = L"ASC";
-                                                if (field.find(L"УБЫВ") != std::wstring::npos) {
-                                                    order = L"DESC";
-                                                    field = L"";
+                                                std::wstring field = sortNode.command;
+                                                if (field.find(L"Справочник.Сотрудники.") == 0) {
+                                                    field = field.substr(22);
                                                 }
-                                                if (!field.empty()) {
-                                                    orderBy = L"ORDER BY " + field + L" " + order;
-                                                }
+                                                if (field == L"Код") field = L"ID";
+                                                else if (field == L"Наименование") field = L"Name";
+                                                else if (field == L"Отдел") field = L"Department";
+                                                else if (field == L"Оклад") field = L"Salary";
+
+                                                orderBy = L"ORDER BY " + field;
                                                 break;
                                             }
                                         }
                                         break;
                                     }
                                 }
-                                processRest(node.id);
-                                continue;
-                            }
-
-                            // ========== ОБРАБОТКА LIMIT (ОГРАНИЧИТЬ) ==========
-                            if (node.command == L"ОГРАНИЧИТЬ") {
-                                for (const auto& nextConn : g_nodeConnections) {
-                                    if (nextConn.sourceNodeId == node.id) {
-                                        for (const auto& limitNode : g_visualNodes) {
-                                            if (limitNode.id == nextConn.targetNodeId) {
-                                                limit = L"LIMIT " + limitNode.text;
-                                                break;
-                                            }
-                                        }
-                                        break;
-                                    }
-                                }
-                                processRest(node.id);
-                                continue;
-                            }
-
-                            // Пропускаем обработанные специальные блоки и поля
-                            if (node.command == L"ИЗ" || node.command == L"ГДЕ" ||
-                                node.command == L"СОРТИРОВАТЬ ПО" || node.command == L"ОГРАНИЧИТЬ" ||
-                                node.command.find(L"Справочник.") == 0) {
                                 processRest(node.id);
                                 continue;
                             }
@@ -2432,34 +2408,18 @@ std::wstring TranslateToSQL() {
             }
             };
 
-        OutputDebugString(L"TranslateToSQL: processRest...\n");
         processRest(startNode->id);
 
-        // ========== 3. ПРОВЕРКИ ПЕРЕД ФОРМИРОВАНИЕМ ЗАПРОСА ==========
-
-        // ✅ ПРОВЕРКА 1: Есть ли таблица?
-        if (!hasTableConnected || fromTable.empty()) {
-            AddLogMessage(LogLevel::LOG_ERROR, L"❌ Не указана таблица! Добавьте блок ИЗ и соедините его со справочником", -1, -1);
-            isTranslating = false;
-            return L"";
-        }
-
-        // ✅ ПРОВЕРКА 2: Есть ли блок ИЗ?
-        if (!hasFrom) {
-            AddLogMessage(LogLevel::LOG_ERROR, L"❌ Отсутствует блок ИЗ! Добавьте его в запрос", -1, -1);
-            isTranslating = false;
-            return L"";
-        }
-
-        // ========== 4. ФОРМИРУЕМ SQL ЗАПРОС ==========
-
-        // SELECT - НЕ подставляем * если нет полей!
+        // ========== 4. ФОРМИРУЕМ SQL ==========
         sql = L"SELECT ";
+
+        if (hasDistinct) {
+            sql += L"DISTINCT ";
+        }
+
+        // НЕ ДОБАВЛЯЙТЕ TOP/ПЕРВЫЕ В SELECT!
         if (selectFields.empty()) {
-            // ← ИСПРАВЛЕНО: сообщаем об ошибке вместо подстановки *
-            AddLogMessage(LogLevel::LOG_ERROR, L"❌ Не выбраны поля! Подключите поля к блоку ВЫБРАТЬ*", -1, -1);
-            isTranslating = false;
-            return L"";
+            sql += L"*";
         }
         else {
             for (size_t i = 0; i < selectFields.size(); ++i) {
@@ -2470,21 +2430,26 @@ std::wstring TranslateToSQL() {
         sql += L"\r\n";
 
         // FROM
+        if (fromTable.empty()) {
+            AddLogMessage(LogLevel::LOG_ERROR, L"❌ Не указана таблица!", -1, -1);
+            isTranslating = false;
+            return L"";
+        }
         sql += L"FROM " + fromTable + L"\r\n";
 
-        // WHERE (только если есть условия)
+        // WHERE
         if (!whereCondition.empty()) {
             sql += L"WHERE " + whereCondition + L"\r\n";
         }
 
-        // ORDER BY
+        // ORDER BY (ДО LIMIT!)
         if (!orderBy.empty()) {
             sql += orderBy + L"\r\n";
         }
 
-        // LIMIT
-        if (!limit.empty()) {
-            sql += limit + L"\r\n";
+        // LIMIT - ТОЛЬКО В КОНЦЕ! (для SQLite)
+        if ((hasFirst || hasLast) && limitValue > 0) {
+            sql += L"LIMIT " + std::to_wstring(limitValue) + L"\r\n";
         }
 
         sql += L";";
@@ -2503,7 +2468,6 @@ std::wstring TranslateToSQL() {
     }
 
     isTranslating = false;
-    OutputDebugString(L"TranslateToSQL: ЗАВЕРШЕН\n");
     return sql;
 }
 
@@ -2528,10 +2492,87 @@ std::wstring GetOriginal1CQuery() {
         return L"";
     }
 
-    // ========== 1. ВЫБРАТЬ ==========
-    query += L"ВЫБРАТЬ\r\n";
+    // ========== 1. СОБИРАЕМ МОДИФИКАТОРЫ ==========
+    std::wstring modifierText;
+    std::wstring distinctText;
+    std::set<int> skipNodeIds;  // ← ТОЛЬКО ЭТО ДОБАВИТЬ
 
-    // Собираем поля (существующий код)
+    for (const auto& conn : g_nodeConnections) {
+        if (conn.sourceNodeId == startNode->id) {
+            for (const auto& node : g_visualNodes) {
+                if (node.id == conn.targetNodeId) {
+                    std::wstring cmd = node.command;
+
+                    if (cmd == L"РАЗЛИЧНЫЕ") {
+                        distinctText = L"РАЗЛИЧНЫЕ";
+                        skipNodeIds.insert(node.id);
+                    }
+                    else if (cmd == L"ПЕРВЫЕ") {
+                        modifierText = L"ПЕРВЫЕ";
+                        skipNodeIds.insert(node.id);
+
+                        for (const auto& conn2 : g_nodeConnections) {
+                            if (conn2.sourceNodeId == node.id) {
+                                for (const auto& numNode : g_visualNodes) {
+                                    if (numNode.id == conn2.targetNodeId) {
+                                        std::wstring numText = numNode.text.empty() ? numNode.command : numNode.text;
+                                        bool isNumber = true;
+                                        for (wchar_t c : numText) {
+                                            if (!iswdigit(c)) {
+                                                isNumber = false;
+                                                break;
+                                            }
+                                        }
+                                        if (isNumber && !numText.empty()) {
+                                            modifierText += L" " + numText;
+                                            skipNodeIds.insert(numNode.id);  // ← ЗАПОМИНАЕМ ЧИСЛОВОЙ БЛОК
+                                        }
+                                        break;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    else if (cmd == L"ПОСЛЕДНИЕ") {
+                        modifierText = L"ПОСЛЕДНИЕ";
+                        skipNodeIds.insert(node.id);
+
+                        for (const auto& conn2 : g_nodeConnections) {
+                            if (conn2.sourceNodeId == node.id) {
+                                for (const auto& numNode : g_visualNodes) {
+                                    if (numNode.id == conn2.targetNodeId) {
+                                        std::wstring numText = numNode.text.empty() ? numNode.command : numNode.text;
+                                        bool isNumber = true;
+                                        for (wchar_t c : numText) {
+                                            if (!iswdigit(c)) {
+                                                isNumber = false;
+                                                break;
+                                            }
+                                        }
+                                        if (isNumber && !numText.empty()) {
+                                            modifierText += L" " + numText;
+                                            skipNodeIds.insert(numNode.id);  // ← ЗАПОМИНАЕМ ЧИСЛОВОЙ БЛОК
+                                        }
+                                        break;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ========== 2. ВЫБРАТЬ С МОДИФИКАТОРАМИ ==========
+    query += L"ВЫБРАТЬ";
+    if (!distinctText.empty()) query += L" " + distinctText;
+    if (!modifierText.empty()) query += L" " + modifierText;
+    query += L"\r\n";
+
+    // ========== 3. СОБИРАЕМ ПОЛЯ (ПРОПУСКАЯ skipNodeIds) ==========
     std::vector<std::wstring> selectFields;
     std::set<int> visitedNodes;
 
@@ -2543,6 +2584,12 @@ std::wstring GetOriginal1CQuery() {
             if (conn.sourceNodeId == nodeId) {
                 for (const auto& node : g_visualNodes) {
                     if (node.id == conn.targetNodeId) {
+                        // ← ПРОПУСКАЕМ БЛОКИ ИЗ skipNodeIds
+                        if (skipNodeIds.count(node.id)) {
+                            collectFields(node.id);
+                            continue;
+                        }
+
                         if (node.command == L"ИЗ") return;
                         if (node.command == L"END") continue;
 
@@ -2550,7 +2597,10 @@ std::wstring GetOriginal1CQuery() {
                         if (fieldName.find(L"Справочник.Сотрудники.") == 0) {
                             fieldName = fieldName.substr(22);
                         }
-                        selectFields.push_back(fieldName);
+
+                        if (!fieldName.empty()) {
+                            selectFields.push_back(fieldName);
+                        }
                         collectFields(node.id);
                     }
                 }
@@ -2561,8 +2611,7 @@ std::wstring GetOriginal1CQuery() {
     collectFields(startNode->id);
 
     if (selectFields.empty()) {
-        AddLogMessage(LogLevel::LOG_WARNING, L"⚠️ Нет выбранных полей!", -1, -1);
-        query += L"    -- НЕТ ВЫБРАННЫХ ПОЛЕЙ --\r\n";
+        query += L"    *\r\n";
     }
     else {
         for (size_t i = 0; i < selectFields.size(); ++i) {
@@ -2572,43 +2621,46 @@ std::wstring GetOriginal1CQuery() {
         }
     }
 
-    // ========== 2. ИЗ ==========
-    query += L"ИЗ\r\n";
+    // ========== 4. ИЗ ==========
+    VisualNode* fromNode = nullptr;
+    for (auto& node : g_visualNodes) {
+        if (node.command == L"ИЗ") {
+            fromNode = &node;
+            break;
+        }
+    }
 
-    bool foundTable = false;
-    for (const auto& node : g_visualNodes) {
-        if (node.command.find(L"Справочник.") == 0) {
-            int dotCount = 0;
-            for (wchar_t c : node.command) {
-                if (c == L'.') dotCount++;
-            }
-            if (dotCount == 1) {
-                bool hasConnectionToFrom = false;
-                for (const auto& conn : g_nodeConnections) {
-                    for (const auto& fromNode : g_visualNodes) {
-                        if (fromNode.command == L"ИЗ" && conn.sourceNodeId == fromNode.id && conn.targetNodeId == node.id) {
-                            hasConnectionToFrom = true;
+    if (!fromNode) {
+        query += L"ИЗ\r\n    -- НЕТ БЛОКА ИЗ --\r\n";
+    }
+    else {
+        query += L"ИЗ\r\n";
+        bool foundTable = false;
+        for (const auto& conn : g_nodeConnections) {
+            if (conn.sourceNodeId == fromNode->id) {
+                for (const auto& node : g_visualNodes) {
+                    if (node.id == conn.targetNodeId) {
+                        if (node.command.find(L"Справочник.") == 0 ||
+                            node.command == L"Employees" ||
+                            node.command == L"Products" ||
+                            node.command == L"Orders") {
+                            std::wstring tableName = node.command;
+                            if (tableName == L"Employees") tableName = L"Справочник.Сотрудники";
+                            else if (tableName == L"Products") tableName = L"Справочник.Товары";
+                            else if (tableName == L"Orders") tableName = L"Справочник.Заказы";
+                            query += L"    " + tableName + L"\r\n";
+                            foundTable = true;
                             break;
                         }
                     }
                 }
-                if (hasConnectionToFrom) {
-                    query += L"    " + node.command + L"\r\n";
-                    foundTable = true;
-                    break;
-                }
+                if (foundTable) break;
             }
         }
+        if (!foundTable) query += L"    -- НЕТ ТАБЛИЦЫ --\r\n";
     }
 
-    if (!foundTable) {
-        AddLogMessage(LogLevel::LOG_ERROR, L"❌ Не найдена таблица!", -1, -1);
-        query += L"    -- НЕТ ТАБЛИЦЫ --\r\n";
-        return L"";
-    }
-
-    // ========== 3. НОВОЕ: ГДЕ ==========
-    // Ищем блок ГДЕ и собираем условие
+    // ========== 5. ОБРАБОТКА ГДЕ (если есть) ==========
     VisualNode* whereNode = nullptr;
     for (auto& node : g_visualNodes) {
         if (node.command == L"ГДЕ") {
@@ -2630,11 +2682,10 @@ std::wstring GetOriginal1CQuery() {
         if (hasConnections) {
             query += L"ГДЕ\r\n";
 
-            // Собираем условие (аналогично TranslateToSQL)
             std::wstring condition;
             std::set<int> visitedWhereNodes;
 
-            std::function<void(int)> collectWhereCondition = [&](int nodeId) {
+            std::function<void(int)> collectCondition = [&](int nodeId) {
                 if (visitedWhereNodes.count(nodeId)) return;
                 visitedWhereNodes.insert(nodeId);
 
@@ -2643,25 +2694,22 @@ std::wstring GetOriginal1CQuery() {
                         for (const auto& n : g_visualNodes) {
                             if (n.id == conn.targetNodeId && n.command != L"END") {
                                 std::wstring txt = n.command.empty() ? n.text : n.command;
-                                if (n.command == L"Кастом Блок") {
-                                    txt = n.customText.empty() ? n.text : n.customText;
-                                }
 
-                                // Преобразуем русские поля в английские для отображения
-                                if (txt.find(L"Код") != std::wstring::npos) txt = L"Код";
-                                else if (txt.find(L"Наименование") != std::wstring::npos) txt = L"Наименование";
-                                else if (txt.find(L"Отдел") != std::wstring::npos) txt = L"Отдел";
-                                else if (txt.find(L"Оклад") != std::wstring::npos) txt = L"Оклад";
+                                // Преобразуем операторы
+                                if (txt == L"==") txt = L"=";
+                                else if (txt == L"!=") txt = L"<>";
+                                else if (txt == L"И") txt = L"И";
+                                else if (txt == L"ИЛИ") txt = L"ИЛИ";
 
                                 condition += txt + L" ";
-                                collectWhereCondition(n.id);
+                                collectCondition(n.id);
                             }
                         }
                     }
                 }
                 };
 
-            collectWhereCondition(whereNode->id);
+            collectCondition(whereNode->id);
 
             if (!condition.empty()) {
                 if (condition.back() == L' ') condition.pop_back();
@@ -2670,10 +2718,14 @@ std::wstring GetOriginal1CQuery() {
         }
     }
 
-    // ========== 4. НОВОЕ: СОРТИРОВАТЬ ПО (опционально) ==========
+    // ========== 6. ОБРАБОТКА СОРТИРОВКА ПО (если есть) ==========
+    // ========== 6. ОБРАБОТКА СОРТИРОВКИ ==========
+// Ищем ЛЮБОЙ блок сортировки
     VisualNode* orderNode = nullptr;
     for (auto& node : g_visualNodes) {
-        if (node.command == L"СОРТИРОВАТЬ ПО") {
+        if (node.command == L"СОРТИРОВАТЬ ПО" ||
+            node.command == L"УПОРЯДОЧИТЬ ПО ВОЗРАСТ" ||   // ← ДОБАВИТЬ
+            node.command == L"УПОРЯДОЧИТЬ ПО УБЫВ") {      // ← ДОБАВИТЬ
             orderNode = &node;
             break;
         }
@@ -2689,18 +2741,27 @@ std::wstring GetOriginal1CQuery() {
         }
 
         if (hasConnections) {
-            query += L"СОРТИРОВАТЬ ПО\r\n";
+            // Определяем тип сортировки и пишем правильное ключевое слово
+            if (orderNode->command == L"СОРТИРОВАТЬ ПО ВОЗР") {
+                query += L"УПОРЯДОЧИТЬ ПО\r\n";
+            }
+            else if (orderNode->command == L"СОРТИРОВАТЬ ПО УБЫВ") {
+                query += L"УПОРЯДОЧИТЬ ПО УБЫВ\r\n";
+            }
+            else {
+                query += L"СОРТИРОВАТЬ ПО\r\n";
+            }
 
+            // Собираем поле, по которому сортируем
             for (const auto& conn : g_nodeConnections) {
                 if (conn.sourceNodeId == orderNode->id) {
                     for (const auto& sortNode : g_visualNodes) {
                         if (sortNode.id == conn.targetNodeId) {
                             std::wstring field = sortNode.command;
-                            if (field.find(L"Код") != std::wstring::npos) field = L"Код";
-                            else if (field.find(L"Наименование") != std::wstring::npos) field = L"Наименование";
-                            else if (field.find(L"Отдел") != std::wstring::npos) field = L"Отдел";
-                            else if (field.find(L"Оклад") != std::wstring::npos) field = L"Оклад";
-
+                            // Очищаем поле от префиксов
+                            if (field.find(L"Справочник.Сотрудники.") == 0) {
+                                field = field.substr(22);
+                            }
                             query += L"    " + field + L"\r\n";
                             break;
                         }
@@ -2711,34 +2772,40 @@ std::wstring GetOriginal1CQuery() {
         }
     }
 
-    // ========== 5. НОВОЕ: ОГРАНИЧИТЬ (опционально) ==========
-    VisualNode* limitNode = nullptr;
-    for (auto& node : g_visualNodes) {
-        if (node.command == L"ОГРАНИЧИТЬ") {
-            limitNode = &node;
-            break;
-        }
-    }
-
-    if (limitNode) {
-        bool hasConnections = false;
-        for (const auto& conn : g_nodeConnections) {
-            if (conn.sourceNodeId == limitNode->id) {
-                hasConnections = true;
+    // ========== 7. ОБРАБОТКА ОГРАНИЧИТЬ (если есть и нет модификатора ПЕРВЫЕ/ПОСЛЕДНИЕ) ==========
+    // Если уже есть модификатор ПЕРВЫЕ/ПОСЛЕДНИЕ, то ОГРАНИЧИТЬ не добавляем (дублирование)
+    if (modifierText.empty()) {
+        VisualNode* limitNode = nullptr;
+        for (auto& node : g_visualNodes) {
+            if (node.command == L"ОГРАНИЧИТЬ") {
+                limitNode = &node;
                 break;
             }
         }
 
-        if (hasConnections) {
+        if (limitNode) {
+            bool hasConnections = false;
             for (const auto& conn : g_nodeConnections) {
                 if (conn.sourceNodeId == limitNode->id) {
-                    for (const auto& limitValueNode : g_visualNodes) {
-                        if (limitValueNode.id == conn.targetNodeId) {
-                            query += L"ОГРАНИЧИТЬ " + limitValueNode.text + L"\r\n";
-                            break;
-                        }
-                    }
+                    hasConnections = true;
                     break;
+                }
+            }
+
+            if (hasConnections) {
+                for (const auto& conn : g_nodeConnections) {
+                    if (conn.sourceNodeId == limitNode->id) {
+                        for (const auto& limitValueNode : g_visualNodes) {
+                            if (limitValueNode.id == conn.targetNodeId) {
+                                std::wstring limitValue = limitValueNode.text;
+                                if (!limitValue.empty()) {
+                                    query += L"ОГРАНИЧИТЬ " + limitValue + L"\r\n";
+                                }
+                                break;
+                            }
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -3582,7 +3649,7 @@ LRESULT CALLBACK VisualQueryProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPar
     }
 
     case WM_ERASEBKGND:
-        return 1;  // подавляем стирание фона
+        return 1;  // подавляем стирание фона WM_COMMAND 
 
     case WM_LBUTTONDOWN: {
         POINT mousePos = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
@@ -3634,7 +3701,7 @@ LRESULT CALLBACK VisualQueryProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPar
                     // В VisualQueryProc, при создании EDIT
                     HINSTANCE hInst = (HINSTANCE)GetWindowLongPtr(hWnd, GWLP_USERDATA);
                     if (!hInst) {
-                        hInst = GetModuleHandle(NULL); // или ваш глобальный hInstance
+                        hInst = GetModuleHandle(NULL); // или ваш глобальный hInstance WM_COMMAND
                     }
 
                     node.hEdit = CreateWindowEx(
@@ -4206,6 +4273,25 @@ case WM_RBUTTONDOWN: {
     AppendMenuW(hExtraMenu, MF_STRING, 9998, L"✏️ Редактировать блок (E)");
     AppendMenuW(hMainMenu, MF_POPUP, (UINT_PTR)hExtraMenu, L"▸ 5. ДЕЙСТВИЯ ◂");
 
+    // ========== НОВАЯ КАТЕГОРИЯ 6: МОДИФИКАТОРЫ ==========
+    HMENU hModifiersMenu = CreatePopupMenu();
+    AppendMenuW(hModifiersMenu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, L"━━━━━━━ МОДИФИКАТОРЫ ━━━━━━━");
+    AppendMenuW(hModifiersMenu, MF_STRING, 7100, L"🔢 ПЕРВЫЕ (модификатор)");
+    AppendMenuW(hModifiersMenu, MF_STRING, 7101, L"🔢 ПОСЛЕДНИЕ (модификатор)");
+    AppendMenuW(hModifiersMenu, MF_STRING, 7102, L"🔢 РАЗЛИЧНЫЕ (модификатор)");
+    AppendMenuW(hModifiersMenu, MF_STRING, 7103, L"🔢 Числовой блок (3, 5, 10...)");
+    AppendMenuW(hMainMenu, MF_POPUP, (UINT_PTR)hModifiersMenu, L"▸ 6. МОДИФИКАТОРЫ ◂");
+
+    // В категорию 1С КОМАНДЫ (в цикл for) эти команды уже добавятся автоматически,
+// так как они есть в g_sqlCommands. Но если хотите отдельную категорию:
+
+// ========== НОВАЯ КАТЕГОРИЯ 7: СОРТИРОВКА ==========
+    HMENU hSortMenu = CreatePopupMenu();
+    AppendMenuW(hSortMenu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, L"━━━━━━━ СОРТИРОВКА ━━━━━━━");
+    AppendMenuW(hSortMenu, MF_STRING, ID_SORT_ASC, L"📈 СОРТИРОВАТЬ ПО ВОЗРАСТАНИЮ (ASC)");
+    AppendMenuW(hSortMenu, MF_STRING, ID_SORT_DESC, L"📉 СОРТИРОВАТЬ ПО УБЫВАНИЮ (DESC)");
+    AppendMenuW(hMainMenu, MF_POPUP, (UINT_PTR)hSortMenu, L"▸ 7. СОРТИРОВКА ◂");
+
     // Отображаем меню
     TrackPopupMenu(hMainMenu, TPM_LEFTALIGN | TPM_RIGHTBUTTON, screenPos.x, screenPos.y, 0, hWnd, NULL);
 
@@ -4231,7 +4317,7 @@ case WM_MENUSELECT: {
     std::wstring tooltipText;
     int width = 450, height = 60;
 
-    // ========== ПОДСКАЗКИ ДЛЯ КОМАНД 1С (из g_commandHints) ==========
+    // ========== ПОДСКАЗКИ ДЛЯ КОМАНД 1С (из g_commandHints) ========== WM_COMMAND
     if (wmId >= IDC_CONSTRUCTOR_START && wmId < IDC_CONSTRUCTOR_START + (int)g_sqlCommands.size()) {
         int index = wmId - IDC_CONSTRUCTOR_START;
         if (index >= 0 && index < (int)g_commandHints.size()) {
@@ -4622,62 +4708,350 @@ case WM_MENUSELECT: {
             return 0;
         }
         // ========== 3. ОБРАБОТКА СПРАВОЧНИКОВ (НОВАЯ) ========== WM_KEYDOWN
-else if (wmId >= IDC_TABLE_START && wmId < IDC_TABLE_START + 10) {
-    int index = wmId - IDC_TABLE_START;
+        else if (wmId >= IDC_TABLE_START && wmId < IDC_TABLE_START + 10) {
+            int index = wmId - IDC_TABLE_START;
 
-    std::wstring tableName;
-    std::wstring displayName;
+            std::wstring tableName;
+            std::wstring displayName;
 
-    switch (index) {
-    case 0: tableName = L"Справочник.Сотрудники"; displayName = L"Справочник.Сотрудники"; break;
-    case 1: tableName = L"Cправочник.Товары"; displayName = L"Справочник.Товары"; break;
-    case 2: tableName = L"Справочник.Заказы"; displayName = L"Справочник.Заказы"; break;
-    default: return 0;
-    }
+            switch (index) {
+            case 0: tableName = L"Справочник.Сотрудники"; displayName = L"Справочник.Сотрудники"; break;
+            case 1: tableName = L"Cправочник.Товары"; displayName = L"Справочник.Товары"; break;
+            case 2: tableName = L"Справочник.Заказы"; displayName = L"Справочник.Заказы"; break;
+            default: return 0;
+            }
 
-    VisualNode newNode;
-    newNode.id = g_nextNodeId++;
-    newNode.command = tableName;      // Для SQL
-    newNode.text = displayName;        // Отображаемое имя
-    newNode.width = NODE_WIDTH;
-    newNode.height = NODE_HEIGHT;
-    newNode.customText = L"";
+            VisualNode newNode;
+            newNode.id = g_nextNodeId++;
+            newNode.command = tableName;      // Для SQL
+            newNode.text = displayName;        // Отображаемое имя
+            newNode.width = NODE_WIDTH;
+            newNode.height = NODE_HEIGHT;
+            newNode.customText = L"";
 
-    newNode.rect.left = worldPos.x - newNode.width / 2;
-    newNode.rect.right = newNode.rect.left + newNode.width;
-    newNode.rect.top = worldPos.y - newNode.height / 2;
-    newNode.rect.bottom = newNode.rect.top + newNode.height;
+            newNode.rect.left = worldPos.x - newNode.width / 2;
+            newNode.rect.right = newNode.rect.left + newNode.width;
+            newNode.rect.top = worldPos.y - newNode.height / 2;
+            newNode.rect.bottom = newNode.rect.top + newNode.height;
 
-    int pinY = newNode.rect.top + (newNode.height / 2) - PIN_RADIUS;
+            int pinY = newNode.rect.top + (newNode.height / 2) - PIN_RADIUS;
 
-    // Входной и выходной пины WM_KEYDOWN
-    NodePin inputPin;
-    inputPin.type = NodePin::Input;
-    inputPin.name = L"in";
-    inputPin.parentNodeId = newNode.id;
-    inputPin.pinIndex = 0;
-    inputPin.rect.left = newNode.rect.left - PIN_RADIUS;
-    inputPin.rect.right = newNode.rect.left + PIN_RADIUS;
-    inputPin.rect.top = pinY;
-    inputPin.rect.bottom = pinY + PIN_RADIUS * 2;
-    newNode.pins.push_back(inputPin);
+            // Входной и выходной пины WM_KEYDOWN
+            NodePin inputPin;
+            inputPin.type = NodePin::Input;
+            inputPin.name = L"in";
+            inputPin.parentNodeId = newNode.id;
+            inputPin.pinIndex = 0;
+            inputPin.rect.left = newNode.rect.left - PIN_RADIUS;
+            inputPin.rect.right = newNode.rect.left + PIN_RADIUS;
+            inputPin.rect.top = pinY;
+            inputPin.rect.bottom = pinY + PIN_RADIUS * 2;
+            newNode.pins.push_back(inputPin);
 
-    NodePin outputPin;
-    outputPin.type = NodePin::Output;
-    outputPin.name = L"out";
-    outputPin.parentNodeId = newNode.id;
-    outputPin.pinIndex = 1;
-    outputPin.rect.left = newNode.rect.right - PIN_RADIUS;
-    outputPin.rect.right = newNode.rect.right + PIN_RADIUS;
-    outputPin.rect.top = pinY;
-    outputPin.rect.bottom = pinY + PIN_RADIUS * 2;
-    newNode.pins.push_back(outputPin);
+            NodePin outputPin;
+            outputPin.type = NodePin::Output;
+            outputPin.name = L"out";
+            outputPin.parentNodeId = newNode.id;
+            outputPin.pinIndex = 1;
+            outputPin.rect.left = newNode.rect.right - PIN_RADIUS;
+            outputPin.rect.right = newNode.rect.right + PIN_RADIUS;
+            outputPin.rect.top = pinY;
+            outputPin.rect.bottom = pinY + PIN_RADIUS * 2;
+            newNode.pins.push_back(outputPin);
 
-    g_visualNodes.push_back(newNode);
-    InvalidateRect(hWnd, NULL, TRUE);
-    UpdateCompileButtonState();
-    return 0;
-}
+            g_visualNodes.push_back(newNode);
+            InvalidateRect(hWnd, NULL, TRUE);
+            UpdateCompileButtonState();
+            return 0;
+        }
+
+        // ========== 4. ОБРАБОТКА МОДИФИКАТОРОВ ==========
+        else if (wmId == 7100) { // ПЕРВЫЕ
+            OutputDebugString(L"✅ Создание блока ПЕРВЫЕ\n");
+
+            VisualNode newNode;
+            newNode.id = g_nextNodeId++;
+            newNode.command = L"ПЕРВЫЕ";
+            newNode.text = L"ПЕРВЫЕ";
+            newNode.width = 100;
+            newNode.height = NODE_HEIGHT;
+            newNode.customText = L"";
+
+            newNode.rect.left = worldPos.x - newNode.width / 2;
+            newNode.rect.right = newNode.rect.left + newNode.width;
+            newNode.rect.top = worldPos.y - newNode.height / 2;
+            newNode.rect.bottom = newNode.rect.top + newNode.height;
+
+            int pinY = newNode.rect.top + (newNode.height / 2) - PIN_RADIUS;
+
+            // Входной пин (от ВЫБРАТЬ*)
+            NodePin inputPin;
+            inputPin.type = NodePin::Input;
+            inputPin.name = L"in";
+            inputPin.parentNodeId = newNode.id;
+            inputPin.pinIndex = 0;
+            inputPin.rect.left = newNode.rect.left - PIN_RADIUS;
+            inputPin.rect.right = newNode.rect.left + PIN_RADIUS;
+            inputPin.rect.top = pinY;
+            inputPin.rect.bottom = pinY + PIN_RADIUS * 2;
+            newNode.pins.push_back(inputPin);
+
+            // Выходной пин (к числовому блоку)
+            NodePin outputPin;
+            outputPin.type = NodePin::Output;
+            outputPin.name = L"out";
+            outputPin.parentNodeId = newNode.id;
+            outputPin.pinIndex = 1;
+            outputPin.rect.left = newNode.rect.right - PIN_RADIUS;
+            outputPin.rect.right = newNode.rect.right + PIN_RADIUS;
+            outputPin.rect.top = pinY;
+            outputPin.rect.bottom = pinY + PIN_RADIUS * 2;
+            newNode.pins.push_back(outputPin);
+
+            g_visualNodes.push_back(newNode);
+            InvalidateRect(hWnd, NULL, TRUE);
+            UpdateCompileButtonState();
+            return 0;
+            }
+        else if (wmId == 7101) { // ПОСЛЕДНИЕ
+                OutputDebugString(L"✅ Создание блока ПОСЛЕДНИЕ\n");
+
+                VisualNode newNode;
+                newNode.id = g_nextNodeId++;
+                newNode.command = L"ПОСЛЕДНИЕ";
+                newNode.text = L"ПОСЛЕДНИЕ";
+                newNode.width = 100;
+                newNode.height = NODE_HEIGHT;
+
+                newNode.rect.left = worldPos.x - newNode.width / 2;
+                newNode.rect.right = newNode.rect.left + newNode.width;
+                newNode.rect.top = worldPos.y - newNode.height / 2;
+                newNode.rect.bottom = newNode.rect.top + newNode.height;
+
+                int pinY = newNode.rect.top + (newNode.height / 2) - PIN_RADIUS;
+
+                NodePin inputPin;
+                inputPin.type = NodePin::Input;
+                inputPin.name = L"in";
+                inputPin.parentNodeId = newNode.id;
+                inputPin.pinIndex = 0;
+                inputPin.rect.left = newNode.rect.left - PIN_RADIUS;
+                inputPin.rect.right = newNode.rect.left + PIN_RADIUS;
+                inputPin.rect.top = pinY;
+                inputPin.rect.bottom = pinY + PIN_RADIUS * 2;
+                newNode.pins.push_back(inputPin);
+
+                NodePin outputPin;
+                outputPin.type = NodePin::Output;
+                outputPin.name = L"out";
+                outputPin.parentNodeId = newNode.id;
+                outputPin.pinIndex = 1;
+                outputPin.rect.left = newNode.rect.right - PIN_RADIUS;
+                outputPin.rect.right = newNode.rect.right + PIN_RADIUS;
+                outputPin.rect.top = pinY;
+                outputPin.rect.bottom = pinY + PIN_RADIUS * 2;
+                newNode.pins.push_back(outputPin);
+
+                g_visualNodes.push_back(newNode);
+                InvalidateRect(hWnd, NULL, TRUE);
+                UpdateCompileButtonState();
+                return 0;
+                }
+        else if (wmId == 7102) { // РАЗЛИЧНЫЕ
+                    OutputDebugString(L"✅ Создание блока РАЗЛИЧНЫЕ\n");
+
+                    VisualNode newNode;
+                    newNode.id = g_nextNodeId++;
+                    newNode.command = L"РАЗЛИЧНЫЕ";
+                    newNode.text = L"РАЗЛИЧНЫЕ";
+                    newNode.width = 100;
+                    newNode.height = NODE_HEIGHT;
+
+                    newNode.rect.left = worldPos.x - newNode.width / 2;
+                    newNode.rect.right = newNode.rect.left + newNode.width;
+                    newNode.rect.top = worldPos.y - newNode.height / 2;
+                    newNode.rect.bottom = newNode.rect.top + newNode.height;
+
+                    int pinY = newNode.rect.top + (newNode.height / 2) - PIN_RADIUS;
+
+                    NodePin inputPin;
+                    inputPin.type = NodePin::Input;
+                    inputPin.name = L"in";
+                    inputPin.parentNodeId = newNode.id;
+                    inputPin.pinIndex = 0;
+                    inputPin.rect.left = newNode.rect.left - PIN_RADIUS;
+                    inputPin.rect.right = newNode.rect.left + PIN_RADIUS;
+                    inputPin.rect.top = pinY;
+                    inputPin.rect.bottom = pinY + PIN_RADIUS * 2;
+                    newNode.pins.push_back(inputPin);
+
+                    NodePin outputPin;
+                    outputPin.type = NodePin::Output;
+                    outputPin.name = L"out";
+                    outputPin.parentNodeId = newNode.id;
+                    outputPin.pinIndex = 1;
+                    outputPin.rect.left = newNode.rect.right - PIN_RADIUS;
+                    outputPin.rect.right = newNode.rect.right + PIN_RADIUS;
+                    outputPin.rect.top = pinY;
+                    outputPin.rect.bottom = pinY + PIN_RADIUS * 2;
+                    newNode.pins.push_back(outputPin);
+
+                    g_visualNodes.push_back(newNode);
+                    InvalidateRect(hWnd, NULL, TRUE);
+                    UpdateCompileButtonState();
+                    return 0;
+                    }
+        else if (wmId == 7103) { // Числовой блок
+                        OutputDebugString(L"✅ Создание числового блока\n");
+
+                        VisualNode newNode;
+                        newNode.id = g_nextNodeId++;
+                        newNode.command = L"ЧИСЛО";
+                        newNode.text = L"3";  // значение по умолчанию
+                        newNode.customText = L"3";
+                        newNode.width = 60;
+                        newNode.height = NODE_HEIGHT;
+
+                        newNode.rect.left = worldPos.x - newNode.width / 2;
+                        newNode.rect.right = newNode.rect.left + newNode.width;
+                        newNode.rect.top = worldPos.y - newNode.height / 2;
+                        newNode.rect.bottom = newNode.rect.top + newNode.height;
+
+                        int pinY = newNode.rect.top + (newNode.height / 2) - PIN_RADIUS;
+
+                        // Входной пин (от ПЕРВЫЕ/ПОСЛЕДНИЕ)
+                        NodePin inputPin;
+                        inputPin.type = NodePin::Input;
+                        inputPin.name = L"in";
+                        inputPin.parentNodeId = newNode.id;
+                        inputPin.pinIndex = 0;
+                        inputPin.rect.left = newNode.rect.left - PIN_RADIUS;
+                        inputPin.rect.right = newNode.rect.left + PIN_RADIUS;
+                        inputPin.rect.top = pinY;
+                        inputPin.rect.bottom = pinY + PIN_RADIUS * 2;
+                        newNode.pins.push_back(inputPin);
+
+                        // Выходной пин (значение числа)
+                        NodePin outputPin;
+                        outputPin.type = NodePin::Output;
+                        outputPin.name = L"val";
+                        outputPin.parentNodeId = newNode.id;
+                        outputPin.pinIndex = 1;
+                        outputPin.rect.left = newNode.rect.right - PIN_RADIUS;
+                        outputPin.rect.right = newNode.rect.right + PIN_RADIUS;
+                        outputPin.rect.top = pinY;
+                        outputPin.rect.bottom = pinY + PIN_RADIUS * 2;
+                        newNode.pins.push_back(outputPin);
+
+                        // Делаем числовой блок редактируемым (чтобы можно было изменить число)
+                        newNode.isEditing = true;
+                        newNode.hEdit = nullptr;
+
+                        g_visualNodes.push_back(newNode);
+                        InvalidateRect(hWnd, NULL, TRUE);
+                        UpdateCompileButtonState();
+                        return 0;
+                        }
+
+                        // ========== 5. ОБРАБОТКА СОРТИРОВКИ ==========
+        else if (wmId == ID_SORT_ASC) {  // ID_SORT_ASC = 7200
+            OutputDebugString(L"✅ Создание блока СОРТИРОВАТЬ ПО ВОЗР\n");
+
+            VisualNode newNode;
+            newNode.id = g_nextNodeId++;
+            newNode.command = L"СОРТИРОВАТЬ ПО ВОЗР";
+            newNode.text = L"СОРТИРОВАТЬ ПО ВОЗР";
+            newNode.width = NODE_WIDTH;
+            newNode.height = NODE_HEIGHT;
+            newNode.customText = L"";
+
+            newNode.rect.left = worldPos.x - newNode.width / 2;
+            newNode.rect.right = newNode.rect.left + newNode.width;
+            newNode.rect.top = worldPos.y - newNode.height / 2;
+            newNode.rect.bottom = newNode.rect.top + newNode.height;
+
+            int pinY = newNode.rect.top + (newNode.height / 2) - PIN_RADIUS;
+
+            // Входной пин
+            NodePin inputPin;
+            inputPin.type = NodePin::Input;
+            inputPin.name = L"in";
+            inputPin.parentNodeId = newNode.id;
+            inputPin.pinIndex = 0;
+            inputPin.rect.left = newNode.rect.left - PIN_RADIUS;
+            inputPin.rect.right = newNode.rect.left + PIN_RADIUS;
+            inputPin.rect.top = pinY;
+            inputPin.rect.bottom = pinY + PIN_RADIUS * 2;
+            newNode.pins.push_back(inputPin);
+
+            // Выходной пин
+            NodePin outputPin;
+            outputPin.type = NodePin::Output;
+            outputPin.name = L"out";
+            outputPin.parentNodeId = newNode.id;
+            outputPin.pinIndex = 1;
+            outputPin.rect.left = newNode.rect.right - PIN_RADIUS;
+            outputPin.rect.right = newNode.rect.right + PIN_RADIUS;
+            outputPin.rect.top = pinY;
+            outputPin.rect.bottom = pinY + PIN_RADIUS * 2;
+            newNode.pins.push_back(outputPin);
+
+            g_visualNodes.push_back(newNode);
+            InvalidateRect(hWnd, NULL, TRUE);
+            UpdateCompileButtonState();
+            return 0;
+            }
+        else if (wmId == ID_SORT_DESC) {  // ID_SORT_DESC = 7201
+                OutputDebugString(L"✅ Создание блока СОРТИРОВАТЬ ПО УБЫВ\n");
+
+                VisualNode newNode;
+                newNode.id = g_nextNodeId++;
+                newNode.command = L"СОРТИРОВАТЬ ПО УБЫВ";
+                newNode.text = L"СОРТИРОВАТЬ ПО УБЫВ";
+                newNode.width = NODE_WIDTH;
+                newNode.height = NODE_HEIGHT;
+                newNode.customText = L"";
+
+                newNode.rect.left = worldPos.x - newNode.width / 2;
+                newNode.rect.right = newNode.rect.left + newNode.width;
+                newNode.rect.top = worldPos.y - newNode.height / 2;
+                newNode.rect.bottom = newNode.rect.top + newNode.height;
+
+                int pinY = newNode.rect.top + (newNode.height / 2) - PIN_RADIUS;
+
+                NodePin inputPin;
+                inputPin.type = NodePin::Input;
+                inputPin.name = L"in";
+                inputPin.parentNodeId = newNode.id;
+                inputPin.pinIndex = 0;
+                inputPin.rect.left = newNode.rect.left - PIN_RADIUS;
+                inputPin.rect.right = newNode.rect.left + PIN_RADIUS;
+                inputPin.rect.top = pinY;
+                inputPin.rect.bottom = pinY + PIN_RADIUS * 2;
+                newNode.pins.push_back(inputPin);
+
+                NodePin outputPin;
+                outputPin.type = NodePin::Output;
+                outputPin.name = L"out";
+                outputPin.parentNodeId = newNode.id;
+                outputPin.pinIndex = 1;
+                outputPin.rect.left = newNode.rect.right - PIN_RADIUS;
+                outputPin.rect.right = newNode.rect.right + PIN_RADIUS;
+                outputPin.rect.top = pinY;
+                outputPin.rect.bottom = pinY + PIN_RADIUS * 2;
+                newNode.pins.push_back(outputPin);
+
+                g_visualNodes.push_back(newNode);
+                InvalidateRect(hWnd, NULL, TRUE);
+                UpdateCompileButtonState();
+                return 0;
+                }
+
+
+
+
+
+
 
 
 
@@ -6721,7 +7095,7 @@ case WM_CTLCOLOREDIT: {
             }
 
             // Нужно обновить уже открытое диалоговое окно
-            // Для этого нужно найти окно ResultDialogClass и обновить в нём текст
+            // Для этого нужно найти окно ResultDialogClass и обновить в нём текст WM_RBUTTONDOWN
             HWND hResultDlg = FindWindow(L"ResultDialogClass", NULL);
             if (hResultDlg && IsWindow(hResultDlg)) {
                 // Обновляем среднюю колонку
@@ -6749,8 +7123,8 @@ case WM_CTLCOLOREDIT: {
                 // 1. Получаем запросы
                 std::wstring original1CQuery = GetOriginal1CQuery();
                 std::wstring sqlQuery = TranslateToSQL();
-
-                // ========== ОТЛАДКА 1: ВЫВОДИМ ВАШ ЗАПРОС ==========
+                // 🔥 🔥 🔥 СЮДА ВСТАВЬТЕ ЭТОТ БЛОК 🔥 🔥 🔥
+                   // ========== ОТЛАДКА: ВЫВОДИМ ВАШ ЗАПРОС ==========
                 OutputDebugString(L"\n╔══════════════════════════════════════════════════════════════════╗\n");
                 OutputDebugString(L"║                     ВАШ ЗАПРОС (1С)                              ║\n");
                 OutputDebugString(L"╚══════════════════════════════════════════════════════════════════╝\n");
@@ -6760,6 +7134,7 @@ case WM_CTLCOLOREDIT: {
                 OutputDebugString(L"║                     ВАШ ЗАПРОС (SQL)                             ║\n");
                 OutputDebugString(L"╚══════════════════════════════════════════════════════════════════╝\n");
                 OutputDebugString((L"\n" + sqlQuery + L"\n").c_str());
+                // ========== КОНЕЦ БЛОКА ОТЛАДКИ ==========
 
                 // 2. Переменные для результатов
                 std::vector<std::wstring> realColumnNames;
@@ -8254,7 +8629,7 @@ void ShowResultDialog(HWND hParent, const ResultDialogData& data) {
     *pData = data;
 
     HWND hDlg = CreateWindowEx(
-        WS_EX_TOPMOST,  // Добавляем WS_EX_TOPMOST   hAIButton ID_COMPILE    5003 WM_USER similarity  CreateStartWindow StartWndProc hCenterButtonHome 
+        WS_EX_TOPMOST,  // Добавляем WS_EX_TOPMOST WM_RBUTTONDOWN  hAIButton ID_COMPILE    5003 WM_USER similarity  CreateStartWindow StartWndProc hCenterButtonHome 
         L"ResultDialogClass",
         L"Результаты анализа запроса",
         WS_POPUP | WS_CAPTION | WS_VISIBLE | WS_CLIPCHILDREN,
